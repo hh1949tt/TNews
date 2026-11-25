@@ -161,6 +161,64 @@ def _dedup_buckets(buckets: dict[str, list]) -> tuple[dict[str, list], int]:
     return out, dropped
 
 
+def _parse_dt(value) -> datetime | None:
+    """容错解析库里的 ISO 时间（naive 本地时间）。"""
+    try:
+        return datetime.fromisoformat(str(value)) if value else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _drop_recent(
+    buckets: dict[str, list], recent: list[dict], strict: bool = False
+) -> tuple[dict[str, list], int]:
+    """跨期判重：剔掉最近 N 期已经播过的条目，返回 (剩余 buckets, 剔除条数)。
+
+    光靠时间窗挡不住重复——自动更新（每 6 小时）与定点定时（07:30/18:00）的窗口
+    互相重叠，跑步模式补条还会回看 12 小时，同一篇稿子很容易连着两期都进候选。
+    这里跟「最近几期真正播出去的标题」比：
+
+    - 链接相同 → 同一篇稿子（转载站链接不同，靠下面的标题比对兜底）；
+    - 标题归一化后完全相同 → 同一篇稿子，RSS 更新了发布时间也照样去掉；
+    - 标题高度相似（_similar，≥0.62），且这条在上一期窗口结束时就已经存在，
+      或者是没有发布时间的热搜条目 → 视为「上期念过的旧闻」；
+    - 发布时间明显晚于上一期窗口的相似标题当作**后续报道**放行，
+      否则「事件有了新进展」会被一起误杀。
+
+    strict=True 时只认链接与完全同名，用于剔得太狠（凑不满一期）时的兜底。
+    """
+    links = {str(r.get("link") or "").strip() for r in recent if r.get("link")}
+    keys = [k for k in (fetcher._norm_key(str(r.get("title") or "")) for r in recent) if k]
+    if not links and not keys:
+        return buckets, 0
+    cutoff = max((d for d in (_parse_dt(r.get("window_end")) for r in recent) if d), default=None)
+
+    out: dict[str, list] = {}
+    dropped = 0
+    for cat, items in buckets.items():
+        keep = []
+        for it in items:
+            link = str(getattr(it, "link", "") or "").strip()
+            if link and link in links:
+                dropped += 1
+                continue
+            key = fetcher._norm_key(it.title)
+            if key and key in keys:
+                dropped += 1
+                continue
+            if not strict and key and keys and cutoff is not None:
+                pub = getattr(it, "published", None)
+                known = bool(getattr(it, "date_known", True))
+                fresh = bool(pub and known and pub > cutoff)
+                if not fresh and any(fetcher._similar(key, k) for k in keys):
+                    dropped += 1
+                    continue
+            keep.append(it)
+        if keep:
+            out[cat] = keep
+    return out, dropped
+
+
 def _apply_shares(
     buckets: dict[str, list], shares: dict[str, int], max_items: int
 ) -> tuple[dict[str, list], set[str]]:
@@ -341,6 +399,30 @@ async def generate_episode(
             log.info("[%s] 跑步模式最终窗口 %s ~ %s，可用 %d / 目标 %d 条",
                      program.id, start, end, got, need)
 
+        # 跨期判重：最近 N 期已经播过的稿子不再重复播
+        # （自动更新与定点定时的窗口有重叠、跑步模式补条会回看 12 小时，光靠时间窗挡不住）
+        keep_episodes = int(cfg.digest.get("dedup_recent_episodes", 3) or 0)
+        recent_pool: list[dict] = []
+        if keep_episodes > 0 and buckets:
+            recent_pool = store.recent_item_titles(program.id, opts.user_id, keep_episodes)
+
+        def _dedup_recent(bs: dict[str, list], tag: str = "") -> dict[str, list]:
+            """跟最近几期播过的条目比对；跑步补条二次抓取后要再跑一遍。"""
+            if not recent_pool or not bs:
+                return bs
+            raw_total = sum(len(v) for v in bs.values())
+            out, dropped = _drop_recent(bs, recent_pool)
+            if sum(len(v) for v in out.values()) < 3 and raw_total >= 3:
+                # 剔得太狠会把一期节目削没：退回严格模式，只认同链接/完全同名
+                out, dropped = _drop_recent(bs, recent_pool, strict=True)
+                log.info("[%s] 跨期判重剔得太多%s，退回严格模式（只认同链接/同名）", program.id, tag)
+            if dropped:
+                log.info("[%s] 跨期判重%s：跳过最近 %d 期播过的 %d 条",
+                         program.id, tag, keep_episodes, dropped)
+            return out
+
+        buckets = _dedup_recent(buckets)
+
         # 源占比：按各源设置的百分比分配名额（空 = 不参考）
         uncapped: set[str] = set()
         if opts.shares:
@@ -446,6 +528,7 @@ async def generate_episode(
                             start, end = w_start, w_end
                         if got >= new_cap:
                             break
+                buckets = _dedup_recent(buckets, "（补条）")
                 log.info("[%s] 跑步模式实测 %.0f 秒 < 目标 %.0f 秒，补 %d 条（上限 %d）重新合成",
                          program.id, meta["duration"], need, add, new_cap)
                 script = summarizer.build_script(

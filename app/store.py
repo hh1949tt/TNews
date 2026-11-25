@@ -374,6 +374,45 @@ class Store:
             row = conn.execute(sql, params).fetchone()
         return int(row["n"]) if row else 0
 
+    def recent_item_titles(self, program_id: str, user_id: int | None = None,
+                           episodes: int = 3) -> list[dict]:
+        """最近 N 期播过的条目，供跨期判重使用：返回 [{title, link, window_end}]，新→旧。
+
+        只读 script 里的 item 段（标题、链接、来源），不返回正文——判重不需要。
+        不同账号的同一档节目各算各的：自动更新按账号隔离，判重也必须隔离。
+        """
+        limit = max(0, int(episodes or 0))
+        if not limit:
+            return []
+        sql = "SELECT script, window_end FROM episodes WHERE program_id = ?"
+        params: list = [program_id]
+        if user_id is not None:
+            sql += " AND user_id = ?"
+            params.append(user_id)
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
+        with self._conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        out: list[dict] = []
+        for row in rows:
+            try:
+                script = json.loads(row["script"]) if row["script"] else {}
+            except (TypeError, ValueError):
+                continue
+            for seg in script.get("segments") or []:
+                if not isinstance(seg, dict) or seg.get("type") != "item":
+                    continue
+                title = str(seg.get("title") or "").strip()
+                if not title:
+                    continue
+                out.append({
+                    "title": title,
+                    "link": str(seg.get("link") or "").strip(),
+                    "source": str(seg.get("source") or "").strip(),
+                    "window_end": row["window_end"],
+                })
+        return out
+
     def delete(self, episode_id: int) -> str | None:
         ep = self.get(episode_id)
         if not ep:

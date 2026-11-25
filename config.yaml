@@ -51,6 +51,7 @@ digest:
   max_items: 14             # 一期节目最多收录多少条
   max_chars_per_item: 120   # 单条口播稿字数上限
   min_chars_per_item: 24    # 低于这个字数视为无效正文
+  dedup_recent_episodes: 3  # 跨期判重：最近 N 期播过的稿子不再重复播（0 = 关闭）
   # 可选的大模型润色（不配置也能跑，走抽取式摘要）
   llm:
     enabled: false

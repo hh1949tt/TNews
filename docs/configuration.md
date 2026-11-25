@@ -52,6 +52,7 @@ digest:
   max_items: 14
   max_chars_per_item: 120
   min_chars_per_item: 24
+  dedup_recent_episodes: 3
   llm:
     enabled: false
     base_url: "https://api.deepseek.com/v1"
@@ -122,6 +123,7 @@ retention_days: 14
 
 - `max_items`：一期最多多少条（页面上选了「目标时长」时以时长折算为准）
 - `max_chars_per_item` / `min_chars_per_item`：单条口播稿的字数上限与有效下限
+- `dedup_recent_episodes`：跨期判重，跟同一账号最近 N 期**实际播出去**的条目标题比对，重复的剔掉；`0` 关闭。判重规则见 [usage.md](usage.md#不重复是怎么做到的)
 - `llm`：可选的大模型润色。`base_url` 填任何 OpenAI 兼容接口，key 从环境变量读（`api_key_env`），**不要写进配置文件**。模型不可用时自动退回抽取式摘要，不会让整期失败。
 
 14 条约 5 分钟，10 条约 3 分半。
