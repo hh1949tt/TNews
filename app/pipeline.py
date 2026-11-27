@@ -368,11 +368,12 @@ async def generate_episode(
                 max_items = math.ceil(max_items * 1.10)
             log.info("[%s] 目标时长 %.0f 分钟 ≈ %d 条（语速 %s）",
                      program.id, opts.target_minutes, max_items, rate)
-        # 每分类抓取上限：默认 40 条够常规节目用；目标条数大时按分类数摊下来往上放，
-        # 封顶 200 条/分类，避免超大目标把单次抓取拖爆
+        # 每分类抓取上限：默认 40 条够常规节目用；目标条数大时直接按目标条数放大。
+        # 不能按「目标÷分类数」摊——分类间内容量不均，摊下来会掐断富裕分类，
+        # 1.0.16 按摊算（如 331/5+10=66）把候选卡死在 ~292/331（v1.0.17 改）。封顶 200。
         per_cat = 40
         if max_items:
-            per_cat = max(40, min(200, math.ceil(int(max_items) / max(1, len(cats))) + 10))
+            per_cat = max(40, min(200, int(max_items)))
 
         log.info("[%s] 抓取 %d 个源，窗口 %s ~ %s（每分类上限 %d 条）",
                  program.id, len(plan), start, end, per_cat)
@@ -562,6 +563,7 @@ async def generate_episode(
             for _round in range(3):
                 if meta["duration"] >= need:
                     break
+                prev_count = script["item_count"]
                 add = max(2, math.ceil((need - meta["duration"]) * spd / 23.0))
                 new_cap = int(max_items) + add
                 got = sum(len(v) for v in buckets.values())
@@ -584,6 +586,11 @@ async def generate_episode(
                     max_items=new_cap, sort=opts.sort or "category",
                     uncapped=uncapped or None,
                 )
+                if script["item_count"] <= prev_count:
+                    # 素材到底了：重选稿也选不出更多条，再全量重合成一遍纯属浪费
+                    log.info("[%s] 补条后可选素材没有增加（%d 条已到底），按实际时长入库",
+                             program.id, prev_count)
+                    break
                 max_items = new_cap
                 script = _apply_meta(script)
                 meta = await tts.synthesize(script, cfg, audio_path, rate=rate, voice=voice,

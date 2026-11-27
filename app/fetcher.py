@@ -187,7 +187,7 @@ async def fetch_weibo_hot(client: httpx.AsyncClient, name: str, category: str, u
                 feed_url=url,
             )
         )
-    return items[:40]
+    return items[:100]
 
 
 async def fetch_feed(client: httpx.AsyncClient, name: str, url: str, category: str) -> list[Item]:
@@ -200,7 +200,7 @@ async def fetch_feed(client: httpx.AsyncClient, name: str, url: str, category: s
 
     items: list[Item] = []
     now = now_local()
-    for entry in parsed.entries[:40]:
+    for entry in parsed.entries[:100]:
         title = clean_text(entry.get("title", ""))
         title = zh_convert(title, "zh-cn").strip()
         if len(title) < 6:
