@@ -103,7 +103,8 @@ def estimate_items(minutes: float, rate: str | None, max_chars: int = 120) -> in
     # 开场白、结束语、各分类引言
     overhead = 30.0
     n = int((float(minutes) * 60 - overhead) / sec_per_item)
-    return max(4, min(80, n))
+    # 上限 600 条 ≈ 2.5 小时：曾因「80 条封顶」导致 120 分钟目标只出 20 分钟（v1.0.16 修）
+    return max(4, min(600, n))
 
 
 def _largest_remainder(total: int, weights: dict[str, int]) -> dict[str, int]:
@@ -354,8 +355,28 @@ async def generate_episode(
                 log.info("[%s] 跨分类判重：去掉 %d 条转载稿", program.id, dup)
             return b
 
-        log.info("[%s] 抓取 %d 个源，窗口 %s ~ %s", program.id, len(plan), start, end)
-        buckets = await _collect(start, end)
+        # 目标条数必须在首次抓取前算好：抓取上限（每分类）要按它放大，
+        # 否则「120 分钟目标估出 300+ 条，每分类只留 40 条」永远凑不齐（v1.0.16 修）
+        rate = opts.rate or cfg.tts.get("rate", "+0%")
+        run_mode = bool(opts.run_km and opts.target_minutes)
+        max_items = opts.max_items
+        if max_items is None and opts.target_minutes:
+            max_items = estimate_items(opts.target_minutes, rate,
+                                       int(cfg.digest.get("max_chars_per_item", 120)))
+            if run_mode:
+                # 跑步模式宁多勿少：估算本身有误差，加 10% 余量，保证合成时长不短于跑步用时
+                max_items = math.ceil(max_items * 1.10)
+            log.info("[%s] 目标时长 %.0f 分钟 ≈ %d 条（语速 %s）",
+                     program.id, opts.target_minutes, max_items, rate)
+        # 每分类抓取上限：默认 40 条够常规节目用；目标条数大时按分类数摊下来往上放，
+        # 封顶 200 条/分类，避免超大目标把单次抓取拖爆
+        per_cat = 40
+        if max_items:
+            per_cat = max(40, min(200, math.ceil(int(max_items) / max(1, len(cats))) + 10))
+
+        log.info("[%s] 抓取 %d 个源，窗口 %s ~ %s（每分类上限 %d 条）",
+                 program.id, len(plan), start, end, per_cat)
+        buckets = await _collect(start, end, per_cat)
         total = sum(len(v) for v in buckets.values())
         log.info("[%s] 窗口内去重后 %d 条", program.id, total)
 
@@ -364,7 +385,7 @@ async def generate_episode(
         if total < 3 and not custom_window:
             fb_start, fb_end = now - timedelta(hours=12), now
             log.info("[%s] 原窗口内容不足，放宽到最近 12 小时", program.id)
-            buckets = await _collect(fb_start, fb_end)
+            buckets = await _collect(fb_start, fb_end, per_cat)
             if sum(len(v) for v in buckets.values()) > total:
                 start, end = fb_start, fb_end
 
@@ -377,17 +398,6 @@ async def generate_episode(
             window=program.window,
             crons=program.cron_list,
         )
-        rate = opts.rate or cfg.tts.get("rate", "+0%")
-        run_mode = bool(opts.run_km and opts.target_minutes)
-        max_items = opts.max_items
-        if max_items is None and opts.target_minutes:
-            max_items = estimate_items(opts.target_minutes, rate,
-                                       int(cfg.digest.get("max_chars_per_item", 120)))
-            if run_mode:
-                # 跑步模式宁多勿少：估算本身有误差，加 10% 余量，保证合成时长不短于跑步用时
-                max_items = math.ceil(max_items * 1.10)
-            log.info("[%s] 目标时长 %.0f 分钟 ≈ %d 条（语速 %s）",
-                     program.id, opts.target_minutes, max_items, rate)
 
         # 跑步模式：条数必须凑够估算值，不够就逐步扩大时间窗（最多放宽到最近 7 天），
         # 避免合成出来的时长明显短于跑步用时；扩窗也凑不够就用现有条数尽力而为。
@@ -400,7 +410,7 @@ async def generate_episode(
                 w_start, w_end = now - timedelta(hours=hours), now
                 log.info("[%s] 跑步模式条数不足（%d/%d），扩大窗口到最近 %d 小时",
                          program.id, got, need, hours)
-                b2 = await _collect(w_start, w_end, 60)
+                b2 = await _collect(w_start, w_end, per_cat)
                 n2 = sum(len(v) for v in b2.values())
                 if n2 > got:
                     buckets, got = b2, n2
@@ -446,7 +456,7 @@ async def generate_episode(
                     w_start, w_end = now - timedelta(hours=hours), now
                     log.info("[%s] 候选不足（%d/%d 条），扩大窗口到最近 %d 小时",
                              program.id, got, need, hours)
-                    b2 = _dedup_recent(await _collect(w_start, w_end, 60), "（扩窗）")
+                    b2 = _dedup_recent(await _collect(w_start, w_end, per_cat), "（扩窗）")
                     n2 = sum(len(v) for v in b2.values())
                     if n2 > got:
                         buckets, got = b2, n2
@@ -536,10 +546,14 @@ async def generate_episode(
         meta = await tts.synthesize(script, cfg, audio_path, rate=rate, voice=voice,
                                     filter_words=opts.filter_words)
 
-        # 跑步模式硬保障：合成完实测时长仍短于总用时 → 按缺口补条数（必要时再扩窗）重新合成，
-        # 宁可超过总用时也不能短；最多补 3 轮，仍不足就按实际结果入库并记日志。
-        if run_mode and opts.target_minutes:
-            need = float(opts.target_minutes) * 60
+        # 合成后时长硬保障（所有设定了目标时长的生成，不只跑步模式）：
+        # 实测时长仍短于目标 → 按缺口补条数（必要时再扩窗）重新合成；
+        # 跑步模式严格对齐总用时，普通模式留 5% 容差（估算误差）；
+        # 最多补 3 轮，仍不足就按实际结果入库并记日志。
+        # 注意：候选条数够但每条实际念出来偏短时同样会触发——「估 300 条只出 20 分钟」
+        # 之类的问题光扩抓取上限挡不住，必须拿合成实测说话（v1.0.16 修）。
+        if opts.target_minutes:
+            need = float(opts.target_minutes) * 60 * (1.0 if run_mode else 0.95)
             try:
                 pct = float(str(rate or "+0%").replace("%", "").replace("+", ""))
             except ValueError:
@@ -551,10 +565,11 @@ async def generate_episode(
                 add = max(2, math.ceil((need - meta["duration"]) * spd / 23.0))
                 new_cap = int(max_items) + add
                 got = sum(len(v) for v in buckets.values())
-                if got < new_cap:
+                # 用户手动选了窗口时不往外扩（custom_window）——那是用户自己定的范围
+                if got < new_cap and (run_mode or not custom_window):
                     for hours in (24, 48, 96, 168):
                         w_start, w_end = now - timedelta(hours=hours), now
-                        b2 = await _collect(w_start, w_end, 60)
+                        b2 = await _collect(w_start, w_end, per_cat)
                         n2 = sum(len(v) for v in b2.values())
                         if n2 > got:
                             buckets, got = b2, n2
@@ -562,7 +577,7 @@ async def generate_episode(
                         if got >= new_cap:
                             break
                 buckets = _dedup_recent(buckets, "（补条）")
-                log.info("[%s] 跑步模式实测 %.0f 秒 < 目标 %.0f 秒，补 %d 条（上限 %d）重新合成",
+                log.info("[%s] 实测 %.0f 秒 < 目标 %.0f 秒，补 %d 条（上限 %d）重新合成",
                          program.id, meta["duration"], need, add, new_cap)
                 script = summarizer.build_script(
                     program_for_run, cfg, buckets, start, end, now,
@@ -574,7 +589,7 @@ async def generate_episode(
                 meta = await tts.synthesize(script, cfg, audio_path, rate=rate, voice=voice,
                                             filter_words=opts.filter_words)
             if meta["duration"] < need:
-                log.warning("[%s] 跑步模式补 %d 轮后仍 %.0f 秒 < %.0f 秒，素材不足，按实际时长入库",
+                log.warning("[%s] 补 %d 轮后仍 %.0f 秒 < 目标 %.0f 秒，素材不足，按实际时长入库",
                             program.id, 3, meta["duration"], need)
 
         episode_id = store.save(script, meta["audio_file"], meta["duration"], meta["chapters"],
