@@ -607,6 +607,9 @@ def _user_gen_options(
         shares=shares,
         user_id=int(owner if owner is not None else uid) or None,
         lookback_hours=hours,
+        # 定时/自动更新/补录的窗口是系统推算的（间隔或距上期），不是用户手选的——
+        # 内容不足时 pipeline 允许自动放宽/扩窗，否则目标时长凑不够（见 generate_episode）
+        hours_is_hint=True,
     )
     return opts
 

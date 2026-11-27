@@ -37,6 +37,9 @@ class GenOptions:
     shares: dict[str, int] | None = None  # 源 url → 占比%（1~100）；空 = 不参考
     run_km: float | None = None  # 跑步模式：距离（公里）；与 target_minutes 一起生成节奏贴合的节目
     filter_words: list[str] | None = None  # 过滤词：只在音频里跳过这些词，文字稿保留原文
+    # True = 窗口是系统推算的（定时按距上期、自动更新按间隔），内容不足时允许自动放宽/扩窗；
+    # False = 窗口是用户在面板手动选的，尊重用户意图不自动改
+    hours_is_hint: bool = False
 
 
 _running: set[str] = set()
@@ -307,7 +310,13 @@ async def generate_episode(
         if not cats:
             cats = list(cfg.categories.keys())
 
-        custom_window = bool(opts.lookback_hours or (opts.window_start and opts.window_end))
+        # 定时/自动更新/补录传来的 lookback_hours 是系统推算的（hours_is_hint=True），
+        # 不算「用户手动指定窗口」——否则它们会被禁用下面的放宽与扩窗保障，
+        # 表现为「自动生成的时长远短于设置的目标」（手动生成显式选窗口，不受影响）。
+        custom_window = (
+            bool(opts.lookback_hours or (opts.window_start and opts.window_end))
+            and not opts.hours_is_hint
+        )
         if opts.lookback_hours:
             start, end = now - timedelta(hours=float(opts.lookback_hours)), now
         elif opts.window_start and opts.window_end:
@@ -422,6 +431,30 @@ async def generate_episode(
             return out
 
         buckets = _dedup_recent(buckets)
+
+        # 普通生成的条数保障（跑步模式在前面另有扩窗 + 合成后补条）：
+        # 估出的目标条数凑不够时逐步扩窗重抓，避免自动更新/定点定时因窗口小、
+        # 跨期判重又剔掉一批，生成出远短于目标时长的节目（「设 25 分钟只出几分钟」）。
+        # 用户在面板手动选的窗口不扩（custom_window=False 才扩）——那是用户自己定的范围。
+        if max_items and not run_mode and not custom_window:
+            need = int(max_items)
+            got = sum(len(v) for v in buckets.values())
+            if got < need:
+                for hours in (24, 48, 96, 168):
+                    if got >= need:
+                        break
+                    w_start, w_end = now - timedelta(hours=hours), now
+                    log.info("[%s] 候选不足（%d/%d 条），扩大窗口到最近 %d 小时",
+                             program.id, got, need, hours)
+                    b2 = _dedup_recent(await _collect(w_start, w_end, 60), "（扩窗）")
+                    n2 = sum(len(v) for v in b2.values())
+                    if n2 > got:
+                        buckets, got = b2, n2
+                        start, end = w_start, w_end
+                    else:
+                        break  # 更大的窗口也抓不回没播过的新内容，别白抓
+                log.info("[%s] 条数保障后窗口 %s ~ %s，可用 %d / 目标 %d 条",
+                         program.id, start, end, got, need)
 
         # 源占比：按各源设置的百分比分配名额（空 = 不参考）
         uncapped: set[str] = set()
