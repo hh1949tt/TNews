@@ -629,6 +629,10 @@ main{padding:16px 16px 8px;max-width:720px;margin:0 auto}
           <div class="seg" id="voiceSeg"></div>
         </div>
         <div class="group">
+          <div class="glabel"><span>音量</span><span class="tools">影响生成的音频，不改变播放器音量</span></div>
+          <div class="seg" id="volumeSeg"></div>
+        </div>
+        <div class="group">
           <div class="glabel"><span>时间范围</span></div>
           <div class="seg" id="modeSeg">
             <button data-mode="recent">最近几小时</button>
@@ -1067,6 +1071,7 @@ const state = {
   winStart: '',
   winEnd: '',
   rate: '+10%',
+  volume: '+0%',    // 本期音量（edge-tts 相对百分比）：跟随设置面板，默认标准
   targetMin: 10,     // 目标时长（分钟），0 = 未选
   targetCustom: '',  // 自定义时长的输入值
   sort: 'category',  // category=按分类 / date=按时间 / source=按平台
@@ -1115,6 +1120,13 @@ const RATES = [
   { label: '很快', v: '+30%' },
 ];
 const LOOKBACKS = [3, 6, 8];
+const VOLUMES = [
+  { label: '很轻', v: '-40%' },
+  { label: '轻', v: '-20%' },
+  { label: '标准', v: '+0%' },
+  { label: '响', v: '+20%' },
+  { label: '很响', v: '+40%' },
+];
 const DURATIONS = [10, 20, 25];   // 预设目标时长（分钟）
 const SORT_LABELS = { category: '按分类', date: '按时间', source: '按平台' };
 const SORT_HINTS = {
@@ -2144,6 +2156,7 @@ function resetGenState(program, episode){
   }
   state.sort = SORT_LABELS[s.sort] ? s.sort : 'category';
   state.voice = (state.meta?.voices || []).some(v => v.value === s.voice) ? s.voice : '';
+  state.volume = VOLUMES.some(v => v.v === s.volume) ? s.volume : '+0%';
 }
 
 /* ------- 记住上次调整的设置（localStorage，按「账号 + 节目」分开存） -------
@@ -2165,7 +2178,7 @@ function savePrefs(){
     prefSet(prefsKey(), JSON.stringify({
       mode: state.genMode, lookback: state.lookback,
       winStart: state.winStart, winEnd: state.winEnd,
-      rate: state.rate, cats: [...state.selectedCats],
+      rate: state.rate, cats: [...state.selectedCats], volume: state.volume,
       feeds: [...state.selectedFeeds],
       targetMin: state.targetMin, targetCustom: state.targetCustom,
       sort: state.sort, voice: state.voice,
@@ -2208,6 +2221,7 @@ function syncAutoSettings(){
         feeds,
         shares: collectShares(feeds),
         rate: state.rate,
+        volume: state.volume,
         target_minutes: effectiveTargetMin(),
         sort: state.sort,
         voice: state.voice,
@@ -2245,6 +2259,7 @@ function loadPrefs(pid){
       ? p.filterWords
       : (Array.isArray(p.filter_words) ? p.filter_words.join('|') : '');
     state.voice = (state.meta?.voices || []).some(v => v.value === p.voice) ? p.voice : '';
+    state.volume = VOLUMES.some(v => v.v === p.volume) ? p.volume : '+0%';
     state.crossday = !!p.crossday;
     return true;
   } catch(e){ return false; }
@@ -2399,6 +2414,16 @@ function renderSheet(){
     });
   } else {
     vs.innerHTML = '<button class="on">默认音色</button>';
+  }
+
+  // 音量：选完即存账号快照（后台自动生成也跟着这个音量走）
+  const volSeg = $('#volumeSeg');
+  if (volSeg){
+    volSeg.innerHTML = VOLUMES.map(v =>
+      `<button data-vol="${v.v}" class="${state.volume === v.v ? 'on' : ''}">${v.label}</button>`).join('');
+    volSeg.querySelectorAll('button').forEach(b => {
+      b.onclick = () => { state.volume = b.dataset.vol; renderSheet(); savePrefs(); };
+    });
   }
 
   // 跨日连续播放
@@ -2625,6 +2650,7 @@ async function saveAuto(hours, opts = {}){
     feeds: cats.flatMap(feedsOf).filter(u => state.selectedFeeds.has(u)),
     shares: collectShares(cats.flatMap(feedsOf).filter(u => state.selectedFeeds.has(u))),
     rate: state.rate,
+    volume: state.volume,
     target_minutes: effectiveTargetMin(),
     sort: state.sort,
     voice: state.voice,
@@ -3357,7 +3383,7 @@ $('#btnQuickGen').onclick = async () => {
   if (state.targetMin === 'custom' && !tmin){ openSheet(); toast('请先在设置里填写目标时长'); return; }
   const pid = state.selectedProgram.id;
   const sh = collectShares(feeds);
-  const body = { program_id: pid, categories: cats, feeds, rate: state.rate, sort: state.sort, voice: state.voice, filter_words: filterWordsList() };
+  const body = { program_id: pid, categories: cats, feeds, rate: state.rate, volume: state.volume, sort: state.sort, voice: state.voice, filter_words: filterWordsList() };
   if (Object.keys(sh).length) body.shares = sh;
   if (tmin) body.target_minutes = tmin;
   if (state.genMode === 'recent'){
@@ -3471,7 +3497,7 @@ $('#btnDoGen').onclick = async () => {
   savePrefs();   // 记住这次的设置，下次打开面板默认显示
   const pid = state.selectedProgram.id;
   const sh2 = collectShares(feeds);
-  const body = { program_id: pid, categories: cats, feeds, rate: state.rate, sort: state.sort, voice: state.voice, filter_words: filterWordsList() };
+  const body = { program_id: pid, categories: cats, feeds, rate: state.rate, volume: state.volume, sort: state.sort, voice: state.voice, filter_words: filterWordsList() };
   if (Object.keys(sh2).length) body.shares = sh2;
   if (tmin) body.target_minutes = tmin;
   if (state.genMode === 'recent'){
@@ -3506,6 +3532,7 @@ $('#btnDoGen').onclick = async () => {
             categories: cats,
             feeds,
             rate: state.rate,
+            volume: state.volume,
             target_minutes: tmin,
             sort: state.sort,
             voice: state.voice,
@@ -3573,7 +3600,7 @@ async function startRunGeneration(km, min, btn, busyLabel){
   if (!feeds.length){ openSheet(); toast('至少勾选一个源'); return; }
   const sh2 = collectShares(feeds);
   const body = {
-    program_id: pid, categories: cats, feeds, rate: state.rate, sort: state.sort, voice: state.voice,
+    program_id: pid, categories: cats, feeds, rate: state.rate, volume: state.volume, sort: state.sort, voice: state.voice,
     filter_words: filterWordsList(),
     run_km: km, run_minutes: min,
   };

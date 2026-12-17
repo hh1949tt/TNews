@@ -29,6 +29,7 @@ class GenOptions:
     window_end: datetime | None = None
     lookback_hours: float | None = None  # 最近 N 小时，优先于 window
     rate: str | None = None
+    volume: str | None = None  # 本期音量（edge-tts，如 "-20%"）；空 = 用 config.yaml 默认
     max_items: int | None = None
     target_minutes: float | None = None  # 目标时长（分钟），按它估算条数；优先于 max_items
     sort: str | None = None  # category=按分类 / date=按时间 / source=按平台
@@ -47,6 +48,7 @@ _running: set[str] = set()
 
 async def synthesize_weather(
     user_id: int | None, wcfg: dict, cfg: Config, store: Store, rate: str = "", voice: str = "",
+    volume: str = "",
 ) -> dict | None:
     """合成（或复用）「今日天气」独立音频，写入 u{id}:weather_audio 并返回其内容。
 
@@ -71,7 +73,8 @@ async def synthesize_weather(
             "title": "今日天气",
             "segments": [{"type": "weather", "title": "今日天气", "text": info["text"]}],
         }
-        meta = await tts.synthesize(wx_script, cfg, AUDIO_DIR / name, rate=rate, voice=voice)
+        meta = await tts.synthesize(wx_script, cfg, AUDIO_DIR / name, rate=rate, voice=voice,
+                                    volume=volume)
         data = {
             "date": today, "file": name, "duration": meta.get("duration", 0),
             "text": info["text"], "place": info.get("place", ""),
@@ -493,6 +496,7 @@ async def generate_episode(
                 wx_data = await synthesize_weather(
                     opts.user_id, wcfg, cfg, store,
                     rate=rate, voice=opts.voice or cfg.tts.get("voice", ""),
+                    volume=opts.volume or cfg.tts.get("volume", ""),
                 )
                 if wx_data:
                     log.info("[%s] 天气播报：%s", program.id, wx_data["text"])
@@ -514,6 +518,8 @@ async def generate_episode(
             s["title"] = f"{s['title']} · 第 {ep_no} 期"
             s["rate"] = rate
             s["voice"] = voice
+            if opts.volume:
+                s["volume"] = opts.volume  # 打开往期时按当期音量回显
             if opts.sort:
                 s["sort"] = opts.sort
             if opts.target_minutes:
@@ -543,9 +549,10 @@ async def generate_episode(
         if opts.filter_words:
             log.info("[%s] 音频过滤词 %d 个：%s（文字稿保留原文）",
                      program.id, len(opts.filter_words), "、".join(opts.filter_words[:8]))
-        log.info("[%s] 开始合成音频，共 %d 条，语速 %s", program.id, script["item_count"], rate)
+        log.info("[%s] 开始合成音频，共 %d 条，语速 %s，音量 %s",
+                 program.id, script["item_count"], rate, opts.volume or "默认")
         meta = await tts.synthesize(script, cfg, audio_path, rate=rate, voice=voice,
-                                    filter_words=opts.filter_words)
+                                    filter_words=opts.filter_words, volume=opts.volume)
 
         # 合成后时长硬保障（所有设定了目标时长的生成，不只跑步模式）：
         # 实测时长仍短于目标 → 按缺口补条数（必要时再扩窗）重新合成；
@@ -594,7 +601,7 @@ async def generate_episode(
                 max_items = new_cap
                 script = _apply_meta(script)
                 meta = await tts.synthesize(script, cfg, audio_path, rate=rate, voice=voice,
-                                            filter_words=opts.filter_words)
+                                            filter_words=opts.filter_words, volume=opts.volume)
             if meta["duration"] < need:
                 log.warning("[%s] 补 %d 轮后仍 %.0f 秒 < 目标 %.0f 秒，素材不足，按实际时长入库",
                             program.id, 3, meta["duration"], need)

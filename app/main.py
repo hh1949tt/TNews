@@ -258,6 +258,7 @@ class GenerateReq(BaseModel):
     window_end: str | None = None  # "18:00"
     lookback_hours: float | None = None  # 最近 N 小时（优先于上面两个）
     rate: str | None = None  # "+10%"
+    volume: str | None = None  # 本期音量（edge-tts，如 "-20%"）；None = 用 config.yaml 默认
     max_items: int | None = None
     target_minutes: float | None = None  # 目标时长（分钟），按它估算条数
     sort: str | None = None  # category=按分类 / date=按时间 / source=按平台
@@ -285,6 +286,7 @@ class AutoReq(BaseModel):
     categories: list[str] | None = None
     feeds: list[str] | None = None
     rate: str | None = None
+    volume: str | None = None  # 每期音量（如 "+0%" / "-20%"）
     target_minutes: float | None = None  # 每期目标时长（分钟）
     sort: str | None = None  # 播报顺序
     voice: str | None = None  # 每期音色
@@ -484,6 +486,22 @@ def _norm_filter_words(v) -> list[str]:
     return out[:20]
 
 
+def _norm_volume(v) -> str | None:
+    """音量归一化：edge-tts 用 '+0%' / '-20%' 这类相对百分比，范围 -100~100。
+
+    空值 = 跟随 config.yaml 默认；非法值一律丢弃（不让第三方 API 的乱值打到 edge-tts）。
+    """
+    if v is None or str(v).strip() == "":
+        return None
+    m = re.fullmatch(r"\s*([+-]?)(\d{1,3})\s*%\s*", str(v))
+    if not m:
+        return None
+    n = int(m.group(2))
+    if n > 100:
+        return None
+    return f"{m.group(1) or '+'}{n}%"
+
+
 def _snapshot_fields(src: dict) -> dict:
     """把前端快照（camelCase）或自动更新设置（snake_case）统一成 GenOptions 字段。"""
     if not isinstance(src, dict):
@@ -507,6 +525,11 @@ def _snapshot_fields(src: dict) -> dict:
         v = src.get(key)
         if isinstance(v, str) and v.strip():
             out[key] = v.strip()
+
+    # 音量：前端快照与 auto 副本都叫 volume（无 camelCase 差异），同样要走校验
+    vol = _norm_volume(src.get("volume"))
+    if vol:
+        out["volume"] = vol
 
     tm = src.get("target_minutes")
     if tm in (None, "", 0):
@@ -662,6 +685,7 @@ AUTO_DEFAULTS: dict = {
     "feeds": None,
     "shares": None,
     "rate": None,
+    "volume": None,  # 音量：None = 跟随设置面板 / config.yaml
     "target_minutes": None,
     "sort": None,
     "voice": None,
@@ -1215,6 +1239,7 @@ async def generate(req: GenerateReq, background: BackgroundTasks, user: dict = D
         feeds=req.feeds,
         shares=req.shares,
         rate=req.rate,
+        volume=_norm_volume(req.volume),
         max_items=req.max_items,
         target_minutes=req.target_minutes,
         sort=req.sort,
@@ -1498,6 +1523,8 @@ async def set_auto(req: AutoReq, user: dict = Depends(require_user)):
         remember_gen_shares(int(user["id"]), str(data.get("program_id") or ""), data["shares"])
     if "rate" in explicit:
         data["rate"] = req.rate or None
+    if "volume" in explicit:
+        data["volume"] = _norm_volume(req.volume)   # 空 = 跟随设置面板
     if "target_minutes" in explicit:
         if req.target_minutes is None:
             data["target_minutes"] = None       # 跟随设置面板
@@ -2158,6 +2185,7 @@ async def admin_gen_options(program_id: str = "", user: dict = Depends(require_a
             "categories": o.categories,
             "feeds": len(o.feeds) if o.feeds else None,
             "rate": o.rate,
+            "volume": o.volume,
             "sort": o.sort,
             "voice": o.voice,
             "target_minutes": o.target_minutes,

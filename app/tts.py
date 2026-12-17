@@ -211,12 +211,13 @@ async def _synth_once(text: str, voice: str, rate: str, volume: str, pitch: str)
 
 
 async def _synth_with_retry(
-    text: str, cfg: Config, retries: int = 2, rate: str | None = None, voice: str | None = None
+    text: str, cfg: Config, retries: int = 2, rate: str | None = None, voice: str | None = None,
+    volume: str | None = None,
 ) -> tuple[bytes, float]:
     tts_cfg = cfg.tts
     voice = voice or tts_cfg.get("voice", "zh-CN-YunxiNeural")
     rate = rate or tts_cfg.get("rate", "+0%")
-    volume = tts_cfg.get("volume", "+0%")
+    volume = volume or tts_cfg.get("volume", "+0%")
     pitch = tts_cfg.get("pitch", "+0Hz")
     last_err: Exception | None = None
     for attempt in range(retries + 1):
@@ -230,7 +231,7 @@ async def _synth_with_retry(
 
 async def synthesize(
     script: dict, cfg: Config, out_path: Path, rate: str | None = None, voice: str | None = None,
-    filter_words: list[str] | None = None,
+    filter_words: list[str] | None = None, volume: str | None = None,
 ) -> dict:
     """合成整期节目，返回时长与章节时间轴。
 
@@ -274,7 +275,8 @@ async def synthesize(
             total_audio = bytearray()
             total_dur = 0.0
             for piece in text.split("\u0000"):
-                audio, dur = await _synth_with_retry(piece, cfg, rate=rate, voice=voice)
+                audio, dur = await _synth_with_retry(piece, cfg, rate=rate, voice=voice,
+                                                     volume=volume)
                 total_audio.extend(audio)
                 total_dur += dur
             return idx, bytes(total_audio), total_dur
